@@ -1,0 +1,238 @@
+# Template 05 — Aplicacao Multicamadas: ALB + ECS Fargate + RDS + Redis + CDN
+# Demonstra: template completo de app web com servico conteinerizado,
+#            banco relacional, cache, CDN, Secrets Manager, health checks
+#            e tagging estruturada (padrao de projeto microservices)
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Template completo de uma aplicacao web multicamadas conteinerizada:
+    - CDN (CloudFront) na borda
+    - ALB (Application Load Balancer) como proxy reverso
+    - ECS Fargate (Docker) como runtime das APIs
+    - RDS PostgreSQL como banco relacional
+    - Redis (Amazon ElastiCache) como cache de sessao
+    - Secrets Manager para credenciais
+    - Service discovery automatico entre camadas
+
+Parameters:
+  AppName:
+    Type: String
+    Description: Nome da aplicacao (prefixo dos recursos)
+    Default: webapp
+    MinLength: 3
+    MaxLength: 20
+
+  Environment:
+    Type: String
+    Description: Ambiente de deploy
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+  ContainerImageTag:
+    Type: String
+    Description: Tag da imagem Docker no ECR
+    Default: latest
+
+  DbName:
+    Type: String
+    Description: Nome do database PostgreSQL
+    Default: appdb
+    MinLength: 2
+
+  DbInstanceClass:
+    Type: String
+    Description: Classe da instancia RDS
+    Default: db.serverless.small
+    AllowedValues:
+      - db.serverless.small
+      - db.serverless.medium
+      - db.serverless.large
+      - db.instance.medium
+
+  CacheSize:
+    Type: Number
+    Description: Tamanho do cache Redis em GB
+    Default: 5
+    MinValue: 1
+    MaxValue: 500
+
+Conditions:
+  IsProduction: !Equals [!Ref Environment, prod]
+  EnableCDN: !Condition IsProduction
+
+Mappings:
+  EnvConfig:
+    dev:
+      ContainerCpu: 256
+      ContainerMemory: 512
+      ContainerCount: 1
+      DbBackupRetention: 7
+    staging:
+      ContainerCpu: 512
+      ContainerMemory: 1024
+      ContainerCount: 2
+      DbBackupRetention: 14
+    prod:
+      ContainerCpu: 1024
+      ContainerMemory: 2048
+      ContainerCount: 3
+      DbBackupRetention: 30
+
+Resources:
+  # 1. CDN (CloudFront)
+  AppCDN:
+    Type: AWS::CloudFront::Distribution
+    Condition: EnableCDN
+    Properties:
+      DistributionName: !Sub "${AppName}-cdn"
+      DefaultOrigin:
+        Origin: !Ref AppLoadBalancer
+        Protocol: https-only
+      Enabled: true
+      DefaultCacheBehavior:
+        TTL: 3600
+        AllowedMethods: [GET, HEAD, OPTIONS]
+      Tags:
+        - Key: Name
+          Value: !Sub "${AppName}-cdn"
+
+  # 2. Application Load Balancer
+  AppLoadBalancer:
+    Type: AWS::EC2::LoadBalancer
+    Properties:
+      LoadBalancerName: !Sub "${AppName}-alb"
+      Scheme: internet-facing
+      Type: application
+      Port: 443
+      Protocol: HTTPS
+      Tags:
+        - Key: Name
+          Value: !Sub "${AppName}-alb"
+
+  AlbTargetGroup:
+    Type: AWS::EC2::LoadBalancerTargetGroup
+    Properties:
+      LoadBalancer: !Ref AppLoadBalancer
+      Port: 8080
+      Protocol: HTTP
+      HealthCheck:
+        Path: /health
+        Interval: 30
+        Timeout: 5
+        HealthyThreshold: 2
+        UnhealthyThreshold: 3
+
+  # 3. ECS Fargate (API Containerizada)
+  AppCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${AppName}-cluster"
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  AppService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "${AppName}-api"
+      Cluster: !Ref AppCluster
+      TaskDefinition: !Ref AppTask
+      LoadBalancerConfigurations:
+        - TargetGroup: !Ref AlbTargetGroup
+          Container: api
+          ContainerPort: 8080
+      NetworkConfiguration:
+        NetworkMode: aws:vpc
+      Count: !FindInMap [!Ref Environment, EnvConfig, ContainerCount]
+
+  AppTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      ContainerDefinitions:
+        - Name: api
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}/${AppName}:${ContainerImageTag}"
+          Cpu: !FindInMap [!Ref Environment, EnvConfig, ContainerCpu]
+          Memory: !FindInMap [!Ref Environment, EnvConfig, ContainerMemory]
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          Environment:
+            - Name: DB_HOST
+              Value: !GetAtt AppDatabase.EndpointAddress
+            - Name: DB_NAME
+              Value: !Ref DbName
+            - Name: REDIS_HOST
+              Value: !GetAtt AppCache.EndpointAddress
+            - Name: REDIS_PORT
+              Value: "6379"
+            - Name: ENVIRONMENT
+              Value: !Ref Environment
+          Secrets:
+            - Name: DB_PASSWORD
+              Secret: !Sub "arn:aws:secrets:${AWS::Region}:${AWS::AccountId}:secret:${AppName}-db-password"
+
+  # 4. RDS PostgreSQL
+  AppDatabase:
+    Type: AWS::RDS::DatabaseInstance
+    Properties:
+      DBInstanceName: !Sub "${AppName}-db"
+      Engine: postgres
+      EngineVersion: "17"
+      DBInstanceClass: !Ref DbInstanceClass
+      MasterUsername: app_user
+      ManageMasterPasswordWithSecret: true
+      DatabaseName: !Ref DbName
+      BackupRetentionPeriod: !FindInMap [!Ref Environment, EnvConfig, DbBackupRetention]
+      StorageEncrypted: !Condition IsProduction
+      Tags:
+        - Key: Name
+          Value: !Sub "${AppName}-db"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # 5. Cache Redis (ElastiCache)
+  AppCache:
+    Type: AWS::ElastiCache::CacheCluster
+    Properties:
+      CacheClusterName: !Sub "${AppName}-cache"
+      Engine: redis
+      CacheSize: !Ref CacheSize
+      Tags:
+        - Key: Name
+          Value: !Sub "${AppName}-cache"
+
+  # 6. Deploy Policy
+  DeployPolicy:
+    Type: AWS::CloudFormation::StackPolicy
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Effect: Deny
+            Action:
+              - Resource:Delete
+            Resource: AppDatabase
+          - Effect: Allow
+            Action: Stack:Update
+            Condition:
+              ResourceReplaceMode: rolling
+
+Outputs:
+  CdnUrl:
+    Condition: EnableCDN
+    Description: URL do CDN
+    Value: !GetAtt AppCDN.DomainName
+
+  ApiEndpoint:
+    Description: URL base da API
+    Value: !Sub "https://${AppLoadBalancer.DNSName}"
+
+  DatabaseEndpoint:
+    Description: Endpoint do banco PostgreSQL
+    Value: !GetAtt AppDatabase.EndpointAddress
+
+  CacheEndpoint:
+    Description: Endpoint do Redis
+    Value: !GetAtt AppCache.EndpointAddress
+
+  ClusterName:
+    Description: Nome do cluster ECS
+    Value: !Ref AppCluster

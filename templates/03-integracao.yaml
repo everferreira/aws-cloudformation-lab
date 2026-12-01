@@ -1,0 +1,141 @@
+# Template 03 — Integração: SQS + Lambda + S3 Notification
+# Demonstra: funções intrínsecas (!Ref, !Sub, !GetAtt, !Join),
+#            evento S3 → SQS → Lambda, política de execução,
+#            e permissões mínimas (principle of least privilege)
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Template de integração orientada a eventos. Um bucket S3 dispara
+  eventos de upload para uma fila SQS, que por sua vez aciona uma
+  função Lambda para processamento (ex: redimensionamento de imagem,
+  validação de arquivo, extração de metadados).
+
+Parameters:
+  ServiceName:
+    Type: String
+    Description: Nome do serviço para nomear recursos
+    Default: document-processor
+    MinLength: 3
+
+  Runtime:
+    Type: String
+    Description: Runtime da função Lambda
+    Default: python3.13
+    AllowedValues:
+      - python3.11
+      - python3.12
+      - python3.13
+      - nodejs22.x
+      - provided.al2023
+
+  MemorySize:
+    Type: Number
+    Description: Memória alocada para Lambda (MB)
+    Default: 256
+    MinValue: 128
+    MaxValue: 10240
+
+Conditions:
+  IsArmArchitecture: !Equals [!Ref Runtime, "provided.al2023"]
+
+Resources:
+  # ─── Bucket de origem ───
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ServiceName}-source-${AWS::AccountId}"
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Queue: !Ref EventQueue
+            Event: s3:ObjectCreated:Put
+            Filter:
+              S3Key:
+                FilterRule:
+                  - Name: suffix
+                    Value: ".pdf"
+
+  # ─── Fila SQS ───
+  EventQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ServiceName}-events"
+      MessageRetentionPeriod: 345600       # 4 dias
+      VisibilityTimeout: 300
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !Sub "arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:${ServiceName}-events"
+
+  # ─── Função Lambda ───
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ServiceName}-processor"
+      Runtime: !Ref Runtime
+      Handler: index.handler
+      MemorySize: !Ref MemorySize
+      Timeout: 120
+      Architecture: !If [!Condition IsArmArchitecture, arm64, x86_64]
+      Code:
+        ZipFile: ./src/processor.zip
+      Environment:
+        Variables:
+          DESTINATION_BUCKET: !Sub "${ServiceName}-processed-${AWS::AccountId}"
+          LOG_LEVEL: INFO
+      Role: !GetAtt ProcessorRole.Arn
+
+  # ─── Permissões ───
+  ProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ServiceName}-lambda-role"
+      ManagedBy: AWS
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+            Resource: !GetAtt EventQueue.Arn
+          - Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+            Resource:
+              - !Sub "arn:aws:s3:::${ServiceName}-source-${AWS::AccountId}/*"
+              - !Sub "arn:aws:s3:::${ServiceName}-processed-${AWS::AccountId}/*"
+          - Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: "*"
+
+  # ─── Gatilho SQS → Lambda ───
+  EventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSource: sqs
+      FunctionName: !Ref ProcessorFunction
+      Queue: !Ref EventQueue
+      BatchSize: 10
+      Enabled: true
+
+Outputs:
+  SourceBucketName:
+    Description: Bucket onde os arquivos são depositados
+    Value: !Ref SourceBucket
+
+  EventQueueUrl:
+    Description: URL da fila SQS
+    Value: !Ref EventQueue
+    Export:
+      Name: !Sub "${AWS::StackName}-QueueUrl"
+
+  LambdaArn:
+    Description: ARN da função Lambda
+    Value: !GetAtt ProcessorFunction.Arn

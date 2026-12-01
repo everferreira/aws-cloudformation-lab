@@ -1,0 +1,84 @@
+# Template 01 — Recurso Básico: Amazon S3 Bucket
+# Demonstra: AWSTemplateFormatVersion, Description, Resources, Outputs
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Template básico que cria um bucket S3 com versionamento ativado,
+  criptografia no trânsito e política de retenção via ciclo de vida.
+  Ideal como ponto de partida para entender a estrutura de um template.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Nome do bucket S3 (deve ser globalmente único)
+    MinLength: 3
+    MaxLength: 63
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]*[a-z0-9]$"
+
+  Environment:
+    Type: String
+    Description: Ambiente alvo (dev, staging, prod)
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+Mappings:
+  EnvConfig:
+    dev:
+      RetentionDays: 7
+      Versioning: Enabled
+    staging:
+      RetentionDays: 30
+      Versioning: Enabled
+    prod:
+      RetentionDays: 365
+      Versioning: Enabled
+
+Conditions:
+  IsProduction: !Equals [!Ref Environment, prod]
+  EnableVersioning: !Equals
+    - !FindInMap [!Ref Environment, EnvConfig, Versioning]
+    - Enabled
+
+Resources:
+  DocumentBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+      AccessControl: !If
+        - !Condition IsProduction
+        - BucketOwnerFullControl
+        - BucketOwnerRead
+      VersioningConfiguration:
+        Status: !If [!Condition EnableVersioning, Enabled, Suspended]
+      LifecycleConfiguration:
+        Rules:
+          - Id: RetentionRule
+            Status: Enabled
+            ExpirationInDays: !FindInMap [!Ref Environment, EnvConfig, RetentionDays]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          ServerSideEncryptionEnabled: true
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DocumentBucket
+      PolicyDocument:
+        Statement:
+          - Action: s3:GetObject
+            Effect: Allow
+            Principal: "*"
+            Resource: !Sub "${DocumentBucket.Arn}/*"
+
+Outputs:
+  BucketName:
+    Description: Nome do bucket criado
+    Value: !Ref BucketName
+
+  BucketARN:
+    Description: ARN do bucket para referência em outras stacks
+    Value: !GetAtt DocumentBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-BucketARN"

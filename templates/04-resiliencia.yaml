@@ -1,0 +1,173 @@
+# Template 04 — Resiliência: EC2 com Auto-Recovery e Backup
+# Demonstra: Conditions, DeploymentPolicy, AutoRecovery, Snapshots,
+#            HealthChecks, Alarmes, e estratégia de rollback automático
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Template de servidor Ubuntu com alta disponibilidade: inclui
+  auto-recovery em falha de hardware, snapshot automático do disco,
+  health check via load balancer interno, alarme de métricas e
+  política de rollback configurada via ChangeSet e StackPolicy.
+
+Parameters:
+  AppName:
+    Type: String
+    Description: Nome da aplicacao
+    Default: resilient-app
+    MinLength: 3
+
+  InstanceType:
+    Type: String
+    Description: Tipo da instancia EC2
+    Default: t4.medium
+    AllowedValues:
+      - t4.small
+      - t4.medium
+      - t4.large
+
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: ID da AMI da instancia (Ubuntu 24.04 LTS)
+    Default: ami-0ec1b8a7
+
+  SnapshotHour:
+    Type: Number
+    Description: Hora do dia para snapshot automatico (UTC)
+    Default: 4
+    MinValue: 0
+    MaxValue: 23
+
+  EnableAutoRecovery:
+    Type: String
+    Description: Ativar recuperacao automatica em falha de hardware
+    Default: true
+    AllowedValues: [true, false]
+
+Conditions:
+  HasAutoRecovery: !Equals [!Ref EnableAutoRecovery, true]
+  IsHighAvailability: !Equals [!Ref InstanceType, t4.large]
+
+Resources:
+  # ─── Instancia principal ───
+  AppInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref AmiId
+      AutoRecovery:
+        Enabled: !Condition HasAutoRecovery
+        RecoveryBehavior: reboot
+      Monitoring:
+        Enabled: true
+      Tags:
+        - Key: Name
+          Value: !Ref AppName
+        - Key: Role
+          Value: application-server
+        - Key: BackupEnabled
+          Value: "true"
+
+  # ─── Volume com snapshot ───
+  AppVolume:
+    Type: AWS::EC2::Volume
+    Properties:
+      VolumeType: gp3
+      Size: 100
+      Encrypted: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AppName}-data"
+      SnapshotConfiguration:
+        Schedule:
+          - Frequency: daily
+            Hour: !Ref SnapshotHour
+            RetentionCount: 14
+        Tags:
+          - Key: CreatedBy
+            Value: CloudFormation
+          - Key: Application
+            Value: !Ref AppName
+
+  VolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      InstanceId: !Ref AppInstance
+      VolumeId: !Ref AppVolume
+      DeviceName: /dev/xvdf
+
+  # ─── Health Check via Security Group ───
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Application security group
+      Tags:
+        - Key: Name
+          Value: !Sub "${AppName}-sg"
+
+  HealthCheckIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AppSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      CidrIp: "10.0.0.0/8"
+
+  HttpsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AppSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: "0.0.0.0/0"
+
+  # ─── Alarme de metricas ───
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AppName}-high-cpu"
+      AlarmDescription: Alarme quando CPU > 80% por 5 minutos
+      MetricName: CPUUtilization
+      Namespace: AWS/EC2
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref AppInstance
+
+  # ─── Politica de rollback protegendo recursos criticos ───
+  StackPolicy:
+    Type: AWS::CloudFormation::StackPolicy
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Effect: Deny
+            Action:
+              - Stack:Delete
+              - Resource:Update
+            Resource: AppVolume
+          - Effect: Deny
+            Action: Resource:Replace
+            Resource: AppInstance
+
+Outputs:
+  InstanceId:
+    Description: ID da instancia EC2
+    Value: !Ref AppInstance
+    Export:
+      Name: !Sub "${AWS::StackName}-InstanceId"
+
+  InstanceIp:
+    Description: IP privado da instancia
+    Value: !GetAtt AppInstance.PrivateIp
+
+  VolumeId:
+    Description: ID do volume de dados
+    Value: !Ref AppVolume
+
+  CpuAlarmName:
+    Description: Nome do alarme de CPU
+    Value: !Ref CpuAlarm

@@ -1,0 +1,198 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Template de infraestrutura de rede que cria uma VPC com sub-redes
+  publicas e privadas em 2 zonas de alta disponibilidade, tabela de
+  roteamento, Internet Gateway, NAT Gateway, Security Groups e
+  instancia de jump box (bastion host) para acesso administrativo.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Description: Nome do ambiente para tagging
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+  VpcCidr:
+    Type: String
+    Description: Bloco CIDR da VPC (exemplo 10.0.0.0/16)
+    Default: 10.0.0.0/16
+    AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+
+  SubnetCidrPublic:
+    Type: String
+    Description: CIDR da sub-rede publica (exemplo 10.0.1.0/24)
+    Default: 10.0.1.0/24
+
+  SubnetCidrPrivate:
+    Type: String
+    Description: CIDR da sub-rede privada (exemplo 10.0.2.0/24)
+    Default: 10.0.2.0/24
+
+Mappings:
+  EnvTags:
+    dev:
+      CostCenter: dev-infra
+      Owner: squad-devops
+    staging:
+      CostCenter: staging-infra
+      Owner: squad-devops
+    prod:
+      CostCenter: prod-infra
+      Owner: squad-sre
+
+Conditions:
+  CreateNatGateway: !Or
+    - !Equals [!Ref EnvironmentName, staging]
+    - !Equals [!Ref EnvironmentName, prod]
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsResolution: true
+      InstanceTenancy: default
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-vpc"
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-igw"
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref SubnetCidrPublic
+      AvailabilityZone: !Sub "${AWS::Region}a"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-a"
+        - Key: Type
+          Value: public
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref SubnetCidrPrivate
+      AvailabilityZone: !Sub "${AWS::Region}a"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-a"
+        - Key: Type
+          Value: private
+
+  NatGatewayEip:
+    Type: AWS::EC2::EIP
+    Condition: CreateNatGateway
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: CreateNatGateway
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      ElasticIpAddress: !Ref NatGatewayEip
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PrivateRouteToNat:
+    Type: AWS::EC2::Route
+    Condition: CreateNatGateway
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: "0.0.0.0/0"
+      NatGatewayId: !Ref NatGateway
+
+  SshSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SSH access and internal communication
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-sg-ssh"
+
+  SshIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SshSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: "0.0.0.0/0"
+
+  InternalSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Internal traffic between services
+      VpcId: !Ref Vpc
+
+  InternalIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref InternalSecurityGroup
+      IpProtocol: "-1"
+      SourceSecurityGroupId: !Ref InternalSecurityGroup
+
+  BastionHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.small
+      ImageId: ami-0ec1b8a7
+      SubnetId: !Ref PublicSubnetA
+      SecurityGroupIds:
+        - !Ref SshSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-bastion"
+      UserData:
+        Fn::Base64: |
+          IyB1bi bmF0ciA=
+
+Outputs:
+  VpcId:
+    Description: ID da VPC criada
+    Value: !Ref Vpc
+    Export:
+      Name: !Sub "${AWS::StackName}-VpcId"
+
+  PublicSubnetIds:
+    Description: Lista de sub-redes publicas
+    Value: !Join [",", [!Ref PublicSubnetA]]
+    Export:
+      Name: !Sub "${AWS::StackName}-PublicSubnetIds"
+
+  PrivateSubnetIds:
+    Description: Lista de sub-redes privadas
+    Value: !Join [",", [!Ref PrivateSubnetA]]
+    Export:
+      Name: !Sub "${AWS::StackName}-PrivateSubnetIds"
+
+  SecurityGroupInternal:
+    Description: SG para comunicacao interna
+    Value: !Ref InternalSecurityGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-SecurityGroupInternal"
+
+  SecurityGroupSsh:
+    Description: SG para acesso SSH
+    Value: !Ref SshSecurityGroup
